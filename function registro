@@ -1,0 +1,253 @@
+<script>
+(function(){
+  const LS_EMP = 'acta_config_empresas'; // compatibilidad
+  const LS_FORM = 'registroAsistencia_v13_logoMeta';
+  function $(sel, ctx=document){ return ctx.querySelector(sel); }
+  const $$ = (sel, ctx=document)=> Array.from(ctx.querySelectorAll(sel));
+  // Resolver API base
+  const API_BASE = new URLSearchParams(location.search).get('api') ?? 'http://asistencia.cargodepot.com.co:3000';
+  const API_CONFIG_URL = API_BASE.replace(/\/+$/,'') + '/api/config';
+
+  function ensureEmpresaPicker(){
+    const logoCell = document.querySelector('.head .logo');
+    if(!logoCell || logoCell.querySelector('.empresa-picker')) return;
+    logoCell.style.position = 'relative';
+    const box = document.createElement('div');
+    box.className = 'empresa-picker';
+    box.style.position = 'absolute';
+    box.style.left = '4px';
+    box.style.top = '4px';
+    box.style.background = '#ffffffcc';
+    box.style.border = '1px solid #cbd5e1';
+    box.style.padding = '4px 6px';
+    box.style.borderRadius = '8px';
+    box.style.fontSize = '11px';
+    box.style.display = 'flex';
+    box.style.alignItems = 'center';
+    box.style.gap = '6px';
+    box.innerHTML = '<span>Empresa:</span> <select id="empresa-select"></select>';
+    logoCell.appendChild(box);
+    // Ocultar en impresión y PDF export
+    const style = document.createElement('style');
+    style.textContent = '@media print{ .empresa-picker{ display:none !important; } } .pdf-export .empresa-picker{ display:none !important; }';
+    document.head.appendChild(style);
+  }
+
+  function loadEmpresas(){
+    try{ return JSON.parse(localStorage.getItem(LS_EMP)??'{}')??{}; }catch(e){ return {}; }
+  }
+
+  async function fetchConfigFromServer(){
+    const r = await fetch(API_CONFIG_URL, { method:'GET', cache:'no-store', headers:{'Accept':'application/json'} });
+    if(!r.ok) throw new Error('GET /api/config falló: ' + r.status);
+    const cfg = await r.json();
+    const empresas = (cfg && cfg.empresas && typeof cfg.empresas==='object') ? cfg.empresas : {};
+    const cargos = Array.isArray(cfg?.cargos) ? cfg.cargos : [];
+    return { empresas, cargos };
+  }
+
+  function normalizeCargos(list){
+    const norm = s => String(s ?? '').trim().toUpperCase();
+    const seen = new Set(); const out = [];
+    for(const c of (list ?? [])){
+      const n = norm(c);
+      if(n && !seen.has(n)){ seen.add(n); out.push(n); }
+    }
+    out.sort((a,b)=> a.localeCompare(b, 'es', { sensitivity: 'base' }));
+    return out;
+  }
+
+  async function populateEmpresaSelect(){
+    ensureEmpresaPicker();
+    const sel = $('#empresa-select'); if(!sel) return;
+    let empresas = {};
+    try{
+      const cfg = await fetchConfigFromServer();
+      empresas = cfg.empresas ?? {};
+      window.__acta_cargos_servidor__ = normalizeCargos(cfg.cargos ?? []);
+      window.__acta_empresas_cache__ = empresas;
+    }catch(err){
+      empresas = loadEmpresas();
+      window.__acta_cargos_servidor__ = normalizeCargos([]);
+      console.warn('[Empresas] usando LocalStorage por fallback:', err);
+    }
+    const keys = Object.keys(empresas);
+    sel.innerHTML = '<option value="">Seleccionar…</option>' + keys.map(k=>`<option value="${k}">${empresas[k]?.displayName??k}</option>`).join('');
+    sel.value = '';
+  }
+
+  function applyEmpresa(key){
+    if(!key) return;
+    let empresas = {};
+    try{ empresas = (window.__acta_empresas_cache__) ?? {}; }catch{}
+    if(!empresas || !Object.keys(empresas).length){ empresas = loadEmpresas(); }
+    if(!Object.keys(empresas).length){
+      fetchConfigFromServer().then(cfg=>{
+        window.__acta_empresas_cache__ = cfg.empresas ?? {};
+      }).catch(()=>{});
+    }
+    const e = empresas[key]; if(!e) return;
+    const li = $('#logo-img'); if(li) li.src = e.logo??'';
+    const c = $('#meta-codigo'); if(c) c.textContent = e.codigo??'';
+    const v = $('#meta-version'); if(v) v.textContent = e.version??'';
+    const f = $('#meta-fecha'); if(f) f.textContent = e.fecha??'';
+    try{
+      const raw = localStorage.getItem(LS_FORM);
+      const data = raw? JSON.parse(raw):{}; data.meta = data.meta??{};
+      data.meta.empresaKey = key; data.logo = e.logo??'';
+      localStorage.setItem(LS_FORM, JSON.stringify(data));
+    }catch(err){}
+    try{
+      window.dispatchEvent(new CustomEvent('ws-patch', { detail: { path: '/meta/codigo', value: e.codigo??'' } }));
+      window.dispatchEvent(new CustomEvent('ws-patch', { detail: { path: '/meta/version', value: e.version??'' } }));
+      window.dispatchEvent(new CustomEvent('ws-patch', { detail: { path: '/meta/fecha', value: e.fecha??'' } }));
+      window.dispatchEvent(new CustomEvent('ws-patch', { detail: { path: '/meta/logo', value: e.logo??'' } }));
+      window.dispatchEvent(new CustomEvent('ws-patch', { detail: { path: '/meta/empresaKey', value: key } }));
+    }catch(err){}
+  }
+
+  // limpiar logo y publicar WS
+  function clearLogoAndBroadcast() {
+    try {
+      const li = document.getElementById('logo-img');
+      if (li) li.src = '';
+
+      try {
+        const raw = localStorage.getItem(LS_FORM);
+        const data = raw ? JSON.parse(raw) : {};
+        data.logo = '';
+        if (!data.meta) data.meta = {};
+        data.meta.empresaKey = '';
+        localStorage.setItem(LS_FORM, JSON.stringify(data));
+      } catch (_) {}
+
+      window.dispatchEvent(new CustomEvent('ws-patch', { detail: { path: '/meta/logo', value: '' } }));
+      window.dispatchEvent(new CustomEvent('ws-patch', { detail: { path: '/meta/empresaKey', value: '' } }));
+    } catch (e) {
+      console.warn('[Empresa] clearLogoAndBroadcast error:', e);
+    }
+  }
+
+  function applyCargosFromServerToTable(){
+    const cargos = Array.isArray(window.__acta_cargos_servidor__) ? window.__acta_cargos_servidor__ : [];
+    const rows = $$('#tabla-asistentes tbody tr');
+    rows.forEach((tr) => {
+      const tdCargo = tr.children && tr.children[3];
+      if(!tdCargo) return;
+      const sel = tdCargo.querySelector('select.cargo') ?? tdCargo.querySelector('select');
+      if(!sel) return;
+      const prev = String(sel.value ?? '').trim().toUpperCase();
+      sel.innerHTML = '';
+      const optEmpty = document.createElement('option'); optEmpty.value = ''; optEmpty.textContent = '';
+      sel.appendChild(optEmpty);
+      cargos.forEach(c => { const o = document.createElement('option'); o.value = c; o.textContent = c; sel.appendChild(o); });
+      if(prev && cargos.includes(prev)){ sel.value = prev; } else { sel.value = ''; }
+      const spanPrint = tdCargo.querySelector('.print-cargo');
+      if(spanPrint){ spanPrint.textContent = sel.options[sel.selectedIndex]?.text ?? ''; }
+      if(!sel.__ws_patched__){
+        sel.addEventListener('change', ()=>{
+          const sp = tdCargo.querySelector('.print-cargo');
+          if(sp) sp.textContent = sel.options[sel.selectedIndex]?.text ?? '';
+          try{
+            const idx = Array.from(tr.parentElement.children).indexOf(tr) + 1;
+            const k = 'row_' + String(idx).padStart(2,'0');
+            window.dispatchEvent(new CustomEvent('ws-patch', { detail: { path: `/participants/${k}/cargo`, value: sel.value } }));
+          }catch{}
+          try{ if(typeof window.save === 'function') window.save(); }catch{}
+        });
+        sel.__ws_patched__ = true;
+      }
+    });
+  }
+
+  async function refreshServerDataAndApply(){
+    try{
+      const cfg = await fetchConfigFromServer();
+      window.__acta_empresas_cache__ = cfg.empresas ?? {};
+      window.__acta_cargos_servidor__ = normalizeCargos(cfg.cargos ?? []);
+    }catch(err){
+      console.warn('[Config] No se pudo leer servidor, se mantiene estado previo/local:', err);
+    }
+    applyCargosFromServerToTable();
+    const sel = $('#empresa-select');
+    if(sel && sel.value){
+      applyEmpresa(sel.value);
+    }
+  }
+
+  async function init(){
+    ensureEmpresaPicker();
+    await populateEmpresaSelect();
+    await refreshServerDataAndApply();
+
+    const sel = document.getElementById('empresa-select');
+    if (sel) {
+      // Estado por defecto: "Seleccionar…" + limpiar logo
+      sel.value = '';
+      clearLogoAndBroadcast();
+
+      sel.addEventListener('change', () => {
+        const v = sel.value;
+        if (!v) {
+          clearLogoAndBroadcast();
+        } else {
+          applyEmpresa(v);
+          refreshServerDataAndApply();
+        }
+      });
+    }
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+
+function autoResizeTextarea(el) {
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = el.scrollHeight + 'px';
+}
+
+function initAutoResizeTextareas() {
+  const ids = ['objetivo', 'temas', 'observaciones'];
+  ids.forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+
+    // Al escribir
+    el.addEventListener('input', () => autoResizeTextarea(el));
+
+    // Al cargar datos (restore / websocket)
+    setTimeout(() => autoResizeTextarea(el), 50);
+  });
+}
+function prepareTextareasForPdf() {
+  const ids = ['objetivo', 'temas', 'observaciones'];
+  const restored = [];
+
+  ids.forEach(id => {
+    const ta = document.getElementById(id);
+    if (!ta) return;
+
+    const text = ta.value?.trim();
+    if (!text) return;
+
+    const div = document.createElement('div');
+    div.className = 'pdf-text';
+    div.textContent = text;
+
+    // reemplazo del nodo
+    ta.parentNode.replaceChild(div, ta);
+
+    restored.push({ parent: div.parentNode, ta, div });
+  });
+
+  // restaurar después del PDF
+  return () => {
+    restored.forEach(({ parent, ta, div }) => {
+      parent.replaceChild(ta, div);
+    });
+  };
+}
+</script>
+</body>
+</html>
